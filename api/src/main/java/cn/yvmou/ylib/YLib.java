@@ -2,6 +2,8 @@ package cn.yvmou.ylib;
 
 import cn.yvmou.ylib.command.CommandManager;
 import cn.yvmou.ylib.config.ConfigurationManager;
+import cn.yvmou.ylib.database.Database;
+import cn.yvmou.ylib.database.DatabaseConfig;
 import cn.yvmou.ylib.logger.Logger;
 import cn.yvmou.ylib.message.MessageService;
 import cn.yvmou.ylib.message.MessageSettings;
@@ -71,6 +73,7 @@ public class YLib {
     private ConfigurationManager configurationManager;
     private Logger logger;
     private volatile MessageService messageService;
+    private volatile Database database;
     private YLibServices services;
 
     private YLib(@NotNull JavaPlugin plugin) throws YLibException {
@@ -188,6 +191,29 @@ public class YLib {
             throw new IllegalStateException("MessageService has not been created yet. Call createMessageService(settings) first.");
         }
         return service;
+    }
+
+    // ========= 数据库服务 =========
+
+    /**
+     * 创建 SQLite / MySQL 数据库实例；首个创建的实例会被缓存并可通过 {@link #getDatabase()} 获取。
+     */
+    @NotNull
+    public Database createDatabase(@NotNull DatabaseConfig config) {
+        Database db = services.createDatabase(config, logger);
+        if (database == null) {
+            database = db;
+        }
+        return db;
+    }
+
+    @NotNull
+    public Database getDatabase() {
+        Database db = database;
+        if (db == null) {
+            throw new IllegalStateException("Database has not been created yet. Call createDatabase(config) first.");
+        }
+        return db;
     }
 
     // ========= 日志服务 ==========

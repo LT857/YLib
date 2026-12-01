@@ -38,3 +38,4 @@ tmp/
 /platform/canvas/build
 /.workbuddy-ai
 /.dsh-gradle
+/core/database/build

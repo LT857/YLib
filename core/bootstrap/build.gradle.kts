@@ -11,6 +11,7 @@ dependencies {
     implementation(project(":core:config"))
     implementation(project(":core:command"))
     implementation(project(":core:message"))
+    implementation(project(":core:database"))
 
     compileOnly("org.spigotmc:spigot-api:1.19.4-R0.1-SNAPSHOT")
 }
