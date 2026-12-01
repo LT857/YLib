@@ -2,6 +2,7 @@ package cn.yvmou.ylib.config;
 
 import cn.yvmou.ylib.logger.Logger;
 import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.configuration.MemoryConfiguration;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.Plugin;
@@ -29,11 +30,11 @@ import java.util.Map;
  * 支持的类型绑定：
  * <ul>
  *     <li>标量：String / 基本类型及包装类 / 枚举（大小写不敏感）</li>
- *     <li>{@code List<T>}：元素按目标泛型转换</li>
- *     <li>数组（{@code String[]}、{@code int[]}…）：文件里照旧写成 YAML 列表，按组件类型转换后装成数组；
+ *     <li>{@code List<T>}：元素按目标泛型转换，支持标量与配置 POJO（YAML 对象列表）</li>
+ *     <li>数组（{@code String[]}、{@code int[]}、{@code Pojo[]}…）：文件里照旧写成 YAML 列表，按组件类型转换后装成数组；
  *         写默认值时也序列化成列表，不会写出 {@code [Ljava.lang.String;@…}</li>
- *     <li>{@code Map<String, V>}（动态键名 section）：V 可为标量、List 或配置 POJO
- *         （POJO 内字段用 {@code @ConfigValue} 声明相对路径，支持再嵌套 Map/POJO）</li>
+ *     <li>配置 POJO：字段通过 {@code @ConfigValue} 声明相对路径，支持嵌套 POJO / Map / {@code List<POJO>}</li>
+ *     <li>{@code Map<String, V>}（动态键名 section）：V 可为标量、List（含 {@code List<POJO>}）或配置 POJO</li>
  * </ul>
  */
 public class ConfigurationLoader {
@@ -349,9 +350,18 @@ public class ConfigurationLoader {
             if (value instanceof ConfigurationSection) {
                 field.set(instance, deserializeMap((ConfigurationSection) value, field));
             } else if (value instanceof Map) {
-                field.set(instance, value);
+                field.set(instance, deserializeMap(mapToSection((Map<?, ?>) value), field));
             }
             // 标量配到 Map 字段属于结构错误，保留 Java 默认值
+            return;
+        }
+
+        // 配置 POJO 字段（顶层结构化 section）
+        if (isConfigPojo(fieldType)) {
+            Object pojo = convertPojoElement(value, fieldType);
+            if (pojo != null) {
+                field.set(instance, pojo);
+            }
             return;
         }
 
@@ -433,8 +443,21 @@ public class ConfigurationLoader {
                 elementType = (Class<?>) args[0];
             }
         }
+        return convertList(raw, elementType);
+    }
 
+    @NotNull
+    private List<Object> convertList(@NotNull List<?> raw, @NotNull Class<?> elementType) {
         List<Object> result = new ArrayList<>(raw.size());
+        if (isConfigPojo(elementType)) {
+            for (Object element : raw) {
+                Object pojo = convertPojoElement(element, elementType);
+                if (pojo != null) {
+                    result.add(pojo);
+                }
+            }
+            return result;
+        }
         for (Object element : raw) {
             result.add(elementType == String.class ? String.valueOf(element) : convertValue(element, elementType));
         }
@@ -447,6 +470,14 @@ public class ConfigurationLoader {
      */
     @NotNull
     private Object convertArray(@NotNull List<?> raw, @NotNull Class<?> componentType) {
+        if (isConfigPojo(componentType)) {
+            List<Object> items = convertList(raw, componentType);
+            Object array = Array.newInstance(componentType, items.size());
+            for (int index = 0; index < items.size(); index++) {
+                Array.set(array, index, items.get(index));
+            }
+            return array;
+        }
         Object array = Array.newInstance(componentType, raw.size());
         for (int index = 0; index < raw.size(); index++) {
             Object element = raw.get(index);
@@ -502,20 +533,14 @@ public class ConfigurationLoader {
             if (List.class.isAssignableFrom(rawType) && raw instanceof List) {
                 Type[] args = parameterized.getActualTypeArguments();
                 Class<?> elementType = args.length > 0 && args[0] instanceof Class ? (Class<?>) args[0] : String.class;
-                List<Object> result = new ArrayList<>();
-                for (Object element : (List<?>) raw) {
-                    result.add(elementType == String.class ? String.valueOf(element) : convertValue(element, elementType));
-                }
-                return result;
+                return convertList((List<?>) raw, elementType);
             }
             return raw;
         }
 
         Class<?> valueClass = (Class<?>) valueType;
         if (isConfigPojo(valueClass)) {
-            return raw instanceof ConfigurationSection
-                ? deserializePojo((ConfigurationSection) raw, valueClass)
-                : null; // 结构不符，保留 null
+            return convertPojoElement(raw, valueClass);
         }
         if (raw instanceof ConfigurationSection) {
             return sectionToMap((ConfigurationSection) raw);
@@ -534,6 +559,48 @@ public class ConfigurationLoader {
         if (Collection.class.isAssignableFrom(type) || Map.class.isAssignableFrom(type)) return false;
         if (type.getName().startsWith("java.") || type.getName().startsWith("org.bukkit.")) return false;
         return true;
+    }
+
+    /**
+     * 将 YAML 映射节点（{@link ConfigurationSection} 或列表元素里的 {@link Map}）反序列化为配置 POJO。
+     */
+    @Nullable
+    private Object convertPojoElement(@Nullable Object element, @NotNull Class<?> pojoType) {
+        if (element instanceof ConfigurationSection) {
+            return deserializePojo((ConfigurationSection) element, pojoType);
+        }
+        if (element instanceof Map) {
+            return deserializePojo(mapToSection((Map<?, ?>) element), pojoType);
+        }
+        logger.warn("Expected YAML mapping for POJO {}, got {}", pojoType.getSimpleName(),
+                element == null ? "null" : element.getClass().getSimpleName());
+        return null;
+    }
+
+    /**
+     * 将 YAML 列表里的 {@link Map} 包装成 {@link ConfigurationSection}，
+     * 复用与顶层 section 完全一致的点分路径、嵌套 POJO / Map / List 绑定逻辑。
+     */
+    @NotNull
+    private ConfigurationSection mapToSection(@NotNull Map<?, ?> map) {
+        MemoryConfiguration root = new MemoryConfiguration();
+        populateSection(root, map);
+        return root;
+    }
+
+    private void populateSection(@NotNull ConfigurationSection target, @NotNull Map<?, ?> map) {
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+            if (entry.getKey() == null) {
+                continue;
+            }
+            String key = String.valueOf(entry.getKey());
+            Object val = entry.getValue();
+            if (val instanceof Map) {
+                populateSection(target.createSection(key), (Map<?, ?>) val);
+            } else {
+                target.set(key, val);
+            }
+        }
     }
 
     /**

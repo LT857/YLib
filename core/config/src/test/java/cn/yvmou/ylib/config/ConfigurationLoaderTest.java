@@ -9,14 +9,18 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -126,6 +130,162 @@ class ConfigurationLoaderTest {
 
         FileConfiguration written = YamlConfiguration.loadConfiguration(configFile(dataFolder));
         assertEquals(Arrays.asList("changed"), written.get("rows"));
+    }
+
+    // ---------------------------------------------------------------- List<POJO> / POJO 绑定
+
+    static class RulePojo {
+        @ConfigValue("match")
+        String match = "#default";
+
+        @ConfigValue("slots")
+        int slots = 1;
+
+        @ConfigValue("meta.priority")
+        int priority = 10;
+
+        RulePojo() {
+        }
+
+        RulePojo(String match, int slots, int priority) {
+            this.match = match;
+            this.slots = slots;
+            this.priority = priority;
+        }
+    }
+
+    static class ModifierPojo {
+        @ConfigValue("attribute")
+        String attribute = "";
+
+        @ConfigValue("amount")
+        double amount = 0.0;
+
+        ModifierPojo() {
+        }
+
+        ModifierPojo(String attribute, double amount) {
+            this.attribute = attribute;
+            this.amount = amount;
+        }
+    }
+
+    static class GemPojo {
+        @ConfigValue("name")
+        String name = "";
+
+        @ConfigValue("modifiers")
+        List<ModifierPojo> modifiers = new ArrayList<>();
+    }
+
+    static class DrillPojo {
+        @ConfigValue("item")
+        String item = "ECHO_SHARD";
+
+        @ConfigValue("cost")
+        double cost = 500.0;
+    }
+
+    @AutoConfiguration(configFile = "pojo-list.yml", version = "1.0.0")
+    static class PojoListConfig {
+        @ConfigValue("slot-rules")
+        List<RulePojo> slotRules = new ArrayList<>(Arrays.asList(
+                new RulePojo("#tier_1", 1, 5),
+                new RulePojo("#tier_2", 2, 10)
+        ));
+
+        @ConfigValue("rule-array")
+        RulePojo[] ruleArray = new RulePojo[]{new RulePojo("#arr", 3, 20)};
+
+        @ConfigValue("drill")
+        DrillPojo drill = new DrillPojo();
+
+        @ConfigValue("gems")
+        Map<String, GemPojo> gems = new LinkedHashMap<>();
+
+        @ConfigValue("grouped-rules")
+        Map<String, List<RulePojo>> groupedRules = new LinkedHashMap<>();
+    }
+
+    @Test
+    @DisplayName("List<POJO>、POJO[]、顶层 POJO 及其默认生成与回读往返一致")
+    void pojoListAndArrayRoundTrip(@TempDir Path dataFolder) throws Exception {
+        ConfigurationLoader ldr = loader(dataFolder);
+        ConfigurationMetadata meta = new ConfigurationParser().parse(PojoListConfig.class);
+
+        PojoListConfig defaults = new PojoListConfig();
+        GemPojo ruby = new GemPojo();
+        ruby.name = "炽炎宝石";
+        ruby.modifiers = Arrays.asList(new ModifierPojo("rpg:damage", 4.5), new ModifierPojo("rpg:crit", 0.05));
+        defaults.gems.put("ruby_1", ruby);
+        defaults.groupedRules.put("weapons", Arrays.asList(new RulePojo("#sword", 2, 1)));
+
+        ldr.generateDefault(defaults, meta);
+        ldr.save(defaults, meta);
+
+        PojoListConfig loaded = new PojoListConfig();
+        loaded.slotRules = new ArrayList<>();
+        loaded.ruleArray = new RulePojo[0];
+        loaded.gems = new LinkedHashMap<>();
+        loaded.groupedRules = new LinkedHashMap<>();
+
+        ldr.load(loaded, meta);
+
+        assertEquals(2, loaded.slotRules.size());
+        assertEquals("#tier_1", loaded.slotRules.get(0).match);
+        assertEquals(1, loaded.slotRules.get(0).slots);
+        assertEquals(5, loaded.slotRules.get(0).priority);
+        assertEquals("#tier_2", loaded.slotRules.get(1).match);
+        assertEquals(2, loaded.slotRules.get(1).slots);
+
+        assertEquals(1, loaded.ruleArray.length);
+        assertEquals("#arr", loaded.ruleArray[0].match);
+        assertEquals(3, loaded.ruleArray[0].slots);
+
+        assertNotNull(loaded.drill);
+        assertEquals("ECHO_SHARD", loaded.drill.item);
+        assertEquals(500.0, loaded.drill.cost);
+
+        GemPojo loadedRuby = loaded.gems.get("ruby_1");
+        assertNotNull(loadedRuby);
+        assertEquals("炽炎宝石", loadedRuby.name);
+        assertEquals(2, loadedRuby.modifiers.size());
+        assertEquals("rpg:damage", loadedRuby.modifiers.get(0).attribute);
+        assertEquals(4.5, loadedRuby.modifiers.get(0).amount);
+        assertEquals("rpg:crit", loadedRuby.modifiers.get(1).attribute);
+        assertEquals(0.05, loadedRuby.modifiers.get(1).amount);
+
+        List<RulePojo> weaponRules = loaded.groupedRules.get("weapons");
+        assertNotNull(weaponRules);
+        assertEquals(1, weaponRules.size());
+        assertEquals("#sword", weaponRules.get(0).match);
+        assertEquals(2, weaponRules.get(0).slots);
+    }
+
+    @Test
+    @DisplayName("List<POJO> 省略可选字段时保留 POJO 默认值，且跳过非法非映射条目")
+    void pojoListPreservesDefaultsAndSkipsMalformedEntries(@TempDir Path dataFolder) throws Exception {
+        String yaml = ""
+                + "slot-rules:\n"
+                + "  - match: '#custom'\n"
+                + "  - 'not-a-map'\n"
+                + "  - match: '#full'\n"
+                + "    slots: 4\n"
+                + "    meta:\n"
+                + "      priority: 99\n";
+        Files.write(new File(dataFolder.toFile(), "pojo-list.yml").toPath(), yaml.getBytes(StandardCharsets.UTF_8));
+
+        PojoListConfig loaded = new PojoListConfig();
+        ConfigurationMetadata meta = new ConfigurationParser().parse(PojoListConfig.class);
+        loader(dataFolder).load(loaded, meta);
+
+        assertEquals(2, loaded.slotRules.size());
+        assertEquals("#custom", loaded.slotRules.get(0).match);
+        assertEquals(1, loaded.slotRules.get(0).slots);       // 省略时保留 POJO 默认值
+        assertEquals(10, loaded.slotRules.get(0).priority);   // 省略点分字段时保留默认值
+        assertEquals("#full", loaded.slotRules.get(1).match);
+        assertEquals(4, loaded.slotRules.get(1).slots);
+        assertEquals(99, loaded.slotRules.get(1).priority);
     }
 
     // ---------------------------------------------------------------- 辅助
